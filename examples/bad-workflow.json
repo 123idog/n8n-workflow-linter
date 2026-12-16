@@ -7,12 +7,14 @@
       "parameters": { "operation": "get", "dataTableId": "demo-table" } },
     { "id": "3", "name": "Only Ready", "type": "n8n-nodes-base.filter", "typeVersion": 2, "position": [400, 0],
       "parameters": { "conditions": { "conditions": [
-        { "leftValue": "={{ $json.status }}", "rightValue": "=ready", "operator": { "type": "string", "operation": "equals" } }
+        { "leftValue": "={{ $json.status }}", "rightValue": "ready", "operator": { "type": "string", "operation": "equals" } }
       ] } } },
     { "id": "4", "name": "Create Lead", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [600, 0],
       "parameters": {
         "method": "POST",
         "url": "https://crm.example.com/api/leads",
+        "sendQuery": true,
+        "queryParameters": { "parameters": [ { "name": "source", "value": "=$json.source" } ] },
         "sendHeaders": true,
         "headerParameters": { "parameters": [ { "name": "Authorization", "value": "Bearer demo_4f8a2b9c7d1e6f3a5b8c9d0e" } ] },
         "jsonBody": "={{ JSON.stringify({ name: $('Get Rows').item.json.name }) }}"

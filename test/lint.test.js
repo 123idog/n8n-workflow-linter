@@ -32,11 +32,23 @@ test('findings are sorted errors first', () => {
   assert.deepEqual(sev, [...sev].sort((a, b) => order[a] - order[b]));
 });
 
-test('N001: "=ready" is flagged, "={{ $json.x }}" and "ready" are not', () => {
+test('N001: an n8n variable without {{ }} is flagged', () => {
   const f = byRule(lint(bad), 'N001');
-  assert.equal(f.length, 1);
-  assert.equal(f[0].node, 'Only Ready');
-  assert.match(f[0].message, /=ready/);
+  assert.deepEqual(f.map((x) => x.node), ['Create Lead']);
+  const set = (value) => ({ name: 'Set', type: 'n8n-nodes-base.set', parameters: { value } });
+  const run = (value) => byRule(lint(wf([trigger, set(value)], link('Start', 'Set'))), 'N001').length;
+  assert.equal(run('=$json.name'), 1);
+  assert.equal(run("=$('Start').item.json.x"), 1);
+  assert.equal(run('={{ $json.name }}'), 0);
+  assert.equal(run('=Hello {{ $json.name }}'), 0);
+});
+
+test('N001: a plain literal after "=" works in n8n and is not a finding', () => {
+  // n8n evaluates "=ready" to "ready". Version 0.1 reported these as errors.
+  for (const value of ['=ready', '=https://api.example.com/v1', '={ "a": 1 }', '=$5 off today']) {
+    const set = { name: 'Set', type: 'n8n-nodes-base.set', parameters: { value } };
+    assert.equal(byRule(lint(wf([trigger, set], link('Start', 'Set'))), 'N001').length, 0, value);
+  }
 });
 
 test('N002: HTTP without retry is flagged; LLM sub-nodes are not', () => {
@@ -59,7 +71,8 @@ test('N004: Data Table get needs returnAll or an explicit limit', () => {
   const dt = (p) => ({ name: 'DT', type: 'n8n-nodes-base.dataTable', parameters: p });
   const run = (p) => byRule(lint(wf([trigger, dt(p)], link('Start', 'DT'))), 'N004').length;
   assert.equal(run({ operation: 'get' }), 1);
-  assert.equal(run({}), 1); // get is the default operation
+  assert.equal(run({ columns: {} }), 0); // the default operation is insert, and exports omit it
+  assert.equal(run({ operation: 'get', resource: 'table' }), 0);
   assert.equal(run({ operation: 'get', returnAll: true }), 0);
   assert.equal(run({ operation: 'get', limit: 500 }), 0);
   assert.equal(run({ operation: 'insert' }), 0);
@@ -73,6 +86,14 @@ test('N005: expression references to missing nodes, both syntaxes', () => {
   };
   const f = byRule(lint(wf([trigger, n], link('Start', 'Set'))), 'N005');
   assert.deepEqual(f.map((x) => x.message.match(/"(.+?)"/)[1]).sort(), ['Ghost', 'Phantom']);
+});
+
+test('N005: DOM helpers in a page built by a Code node are not node references', () => {
+  const code = (jsCode) => ({ name: 'Page', type: 'n8n-nodes-base.code', parameters: { jsCode } });
+  const run = (js) => byRule(lint(wf([trigger, code(js)], link('Start', 'Page'))), 'N005').length;
+  assert.equal(run("const html = `<script>$('saveBtn').onclick = go; $('name').value = ''</script>`"), 0);
+  assert.equal(run("const x = $('Ghost').first().json"), 1);
+  assert.equal(run("const x = $('Ghost')?.all()"), 1);
 });
 
 test('N006: connection to a missing node', () => {
@@ -96,6 +117,19 @@ test('N008: literal secrets in headers, keys and known token shapes', () => {
   assert.equal(run({ url: 'https://x.example.com/?key=AIzaDEMO0000000000000000000000000000' }), 1);
   assert.equal(run({ text: 'sk-DEMO00000000000000000000000' }), 1);
   assert.equal(run({ url: 'https://example.com', tokenizer: 'cl100k' }), 0); // short literal, not a secret
+});
+
+test('N008: keys that are public by design are not secrets', () => {
+  const jwt = (claims) => ['{"alg":"HS256"}', JSON.stringify(claims), 'signature'].map((x) => Buffer.from(x).toString('base64url')).join('.');
+  const run = (value) => {
+    const n = { name: 'Call', type: 'n8n-nodes-base.httpRequest', retryOnFail: true, parameters: { headerParameters: { parameters: [{ name: 'apikey', value }] } } };
+    return byRule(lint(wf([trigger, n], link('Start', 'Call'))), 'N008').length;
+  };
+  assert.equal(run('sb_publishable_demo_demo_demo'), 0);
+  assert.equal(run(jwt({ role: 'anon' })), 0);
+  assert.equal(run(`Bearer ${jwt({ role: 'anon' })}`), 0);
+  assert.equal(run(jwt({ role: 'service_role' })), 1);
+  assert.equal(run('sb_secret_demo_demo_demo'), 1);
 });
 
 test('N009: schedule without timezone', () => {

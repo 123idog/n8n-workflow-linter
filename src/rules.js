@@ -15,7 +15,28 @@ const SECRET_VALUE = [
   /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/, // literal bearer tokens
 ];
 
-const EXPR_REF = [/\$\(\s*(['"`])((?:(?!\1).)+)\1\s*\)/g, /\$node\[\s*(['"`])((?:(?!\1).)+)\1\s*\]/g];
+// $('Name') counts only when an n8n accessor follows. Code nodes also build web pages, where
+// $('someId').value is a DOM helper and not a reference to a node.
+const EXPR_REF = [
+  /\$\(\s*(['"`])((?:(?!\1).)+)\1\s*\)\s*\??\.\s*(?:first|last|all|item|itemMatching|pairedItem|params|context|isExecuted|json)\b/g,
+  /\$node\[\s*(['"`])((?:(?!\1).)+)\1\s*\]/g,
+];
+
+// "=$json.name": an n8n variable right after the "=", but no {{ }} around it.
+const BARE_EXPRESSION = /^=\s*\$(?:json|node|input|binary|env|vars|now|today|execution|workflow|prevNode|itemIndex|runIndex|\()/;
+
+/** Keys that are meant to be public: Supabase publishable keys and the older "anon" JWT. */
+function isPublicKey(value) {
+  const key = value.replace(/^Bearer\s+/i, '');
+  if (key.startsWith('sb_publishable_')) return true;
+  const payload = key.split('.')[1];
+  if (!payload) return false;
+  try {
+    return JSON.parse(Buffer.from(payload, 'base64url').toString()).role === 'anon';
+  } catch {
+    return false;
+  }
+}
 
 function isExpression(v) {
   return typeof v === 'string' && v.startsWith('=');
@@ -46,20 +67,17 @@ const rules = [
   {
     id: 'N001',
     severity: 'error',
-    title: 'Literal value starts with "="',
+    title: 'Expression without {{ }}',
     why:
-      'n8n treats any parameter starting with "=" as an expression. A literal like "=done" (typically from ' +
-      'toggling expression mode, or from generated JSON) switches the field into expression mode by accident, ' +
-      'and has silently broken filter conditions in production. Remove the "=" or write a real {{ }} expression.',
+      'n8n evaluates only what is inside {{ }}. "=$json.name" is therefore the literal text "$json.name", and that text ' +
+      'is what gets written to the CRM or sent to the customer. Nothing fails.',
     check(ctx) {
       const out = [];
       for (const node of ctx.nodes) {
         walk(node.parameters, (v, key, path) => {
-          if (!isExpression(v)) return;
-          if (v.includes('{{')) return; // a real expression
-          if (v.length < 2) return;
-          const field = path.join('.');
-          out.push({ node: node.name, message: `${field} = "${v}" looks like a literal with a stray "=" (no {{ }} inside).` });
+          if (typeof v !== 'string' || v.includes('{{') || !BARE_EXPRESSION.test(v)) return;
+          const shown = v.length > 80 ? v.slice(0, 80) + '…' : v;
+          out.push({ node: node.name, message: `${path.join('.')} = "${shown}" is sent as plain text: the {{ }} is missing.` });
         });
       }
       return out;
@@ -104,7 +122,7 @@ const rules = [
   },
   {
     id: 'N004',
-    severity: 'error',
+    severity: 'warning',
     title: 'Data Table read capped silently',
     why:
       'A Data Table "get" without "Return All" returns a default page (50 rows) and no warning. ' +
@@ -114,8 +132,8 @@ const rules = [
       for (const node of ctx.nodes) {
         if (!/\.dataTable$/i.test(String(node.type || ''))) continue;
         const p = node.parameters || {};
-        const op = p.operation || 'get';
-        if (op === 'get' && p.returnAll !== true && p.limit === undefined) {
+        // An export leaves out default values, and the default operation is insert, not get.
+        if (p.operation === 'get' && p.resource !== 'table' && p.returnAll !== true && p.limit === undefined) {
           out.push({ node: node.name, message: 'Data Table "get" without returnAll or an explicit limit: capped at the default page size.' });
         }
       }
@@ -205,7 +223,7 @@ const rules = [
         // 1) known token shapes anywhere
         walk(node.parameters, (v, key, path) => {
           if (typeof v !== 'string') return;
-          if (SECRET_VALUE.some((re) => re.test(v))) flagged.add(path.join('.'));
+          if (SECRET_VALUE.some((re) => re.test(v)) && !isPublicKey(v)) flagged.add(path.join('.'));
         });
         // 2) name/value pairs (headers, query params, body params) whose name looks secret
         walk(node.parameters, (v, key, path) => {
@@ -213,14 +231,14 @@ const rules = [
           let parent = node.parameters;
           for (const p of path.slice(0, -1)) parent = parent[p];
           const val = parent && parent.value;
-          if (typeof val === 'string' && !isExpression(val) && val.length >= 12) {
+          if (typeof val === 'string' && !isExpression(val) && val.length >= 12 && !isPublicKey(val)) {
             flagged.add(path.slice(0, -1).concat('value').join('.'));
           }
         });
         // 3) parameter keys that look secret with a literal value
         walk(node.parameters, (v, key, path) => {
           if (typeof key !== 'string' || !SECRET_KEY.test(key)) return;
-          if (typeof v === 'string' && !isExpression(v) && v.length >= 12) flagged.add(path.join('.'));
+          if (typeof v === 'string' && !isExpression(v) && v.length >= 12 && !isPublicKey(v)) flagged.add(path.join('.'));
         });
         for (const f of flagged) out.push({ node: node.name, message: `${f} contains what looks like a literal secret.` });
       }
