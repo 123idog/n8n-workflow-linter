@@ -51,6 +51,10 @@ examples/bad-workflow.json  (Demo | Form >> CRM | broken on purpose)
 
 ## Use it from Claude Code
 
+![Claude Code checks a workflow with n8n-lint and advises against deploying it](docs/mcp-demo.gif)
+
+*A real run on an invented workflow, shortened.*
+
 ```bash
 claude mcp add n8n-lint -- npx -y -p github:123idog/n8n-workflow-linter n8n-lint-mcp
 ```
